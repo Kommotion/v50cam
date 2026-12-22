@@ -26,14 +26,22 @@ import java.util.Locale
  * `am start` extras: --ei res 1080 --ei fps 60 --ei bitrate 10 --es camera <id>
  * --es codec mjpeg|h264 --ei quality 80 --es mux lookahead|raw|mpjpeg --ez autostart true
  * --es template record|preview|zsl --es edge off|fast|hq|default
- * --es nr off|fast|hq|default --ei maxexp 0 --es jpeg sw|hw
+ * --es nr off|fast|hq|default --ei maxexp 0 --es shutter auto --ei iso 0
+ * --ei maxgain 0 --es jpeg sw|hw --es focus auto|lock --ez af true|false
  * codec defaults to mjpeg. quality is the JPEG quality, 1 to 100.
  * mux defaults to lookahead: raw mjpeg bytes, SOI shifted so FFmpeg emits each
  * frame immediately. OBS Input Format is mjpeg, with framerate set.
  * mpjpeg is multipart. OBS timestamps it at a fixed 25 fps, so lag grows.
  * It is not recommended. raw is concatenated JPEGs.
  * template defaults to record. edge and nr default to fast when the camera lists it.
- * maxexp is microseconds; 0 leaves auto exposure. jpeg sw is the YUV path; hw is camera JPEG.
+ * maxexp is microseconds; 0 leaves auto exposure.
+ * shutter is auto (default), 1/N such as 1/250, or microseconds. It wins over maxexp.
+ * An invalid shutter stays on auto. iso 0 matches the metered brightness; a positive
+ * iso is the total ISO while exposure is manual. The sensor takes as much as its
+ * range allows and the rest is post-raw digital gain. maxgain 0 means no cap; a
+ * positive maxgain limits that total ISO (for example 3200) to trade brightness
+ * for less noise.
+ * jpeg sw is the YUV path; hw is camera JPEG.
  *
  * Android 12 only allows startForegroundService while this activity is resumed
  * and visible. The autostart bat uses `am start`, which brings this activity to
@@ -69,14 +77,21 @@ class MainActivity : Activity() {
     private var wantEdge: String? = null
     private var wantNr: String? = null
     private var wantMaxExp: Int? = null
+    private var wantShutter: String? = null
+    private var hasShutter = false
+    private var wantIso: Int? = null
+    private var wantMaxGain: Int? = null
     private var wantJpeg: String? = null
     private var wantMux = "lookahead"
+    private var wantAfLock = false
     private var startWhenReady = false
     private var askedCamera = false
     private var askedNotifications = false
     private var resumed = false
     private var permissionRequestInFlight = false
     private var stickyStatus: String? = null
+    private var appliedScreenStreaming = false
+    private var savedBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
 
     private var service: StreamService? = null
     private var bound = false
@@ -188,8 +203,34 @@ class MainActivity : Activity() {
         if (startWhenReady && resumed) tryStart()
     }
 
+    private fun resetWantedDefaults() {
+        wantCamera = null
+        wantRes = 1080
+        wantFps = 60
+        wantBitrate = 10
+        wantMjpeg = true
+        wantQuality = 80
+        wantTemplate = null
+        wantEdge = null
+        wantNr = null
+        wantMaxExp = null
+        wantShutter = null
+        hasShutter = false
+        wantIso = null
+        wantMaxGain = null
+        wantJpeg = null
+        wantMux = "lookahead"
+        wantAfLock = false
+    }
+
     private fun readIntent(intent: Intent?) {
         if (intent == null) return
+        val autostart = intent.getBooleanExtra("autostart", false)
+        if (autostart) {
+            // Reset all launch preferences so extras omitted on a new autostart
+            // do not inherit sticky values from a previous singleTop launch.
+            resetWantedDefaults()
+        }
         if (intent.hasExtra("res")) {
             wantRes = when (intent.getIntExtra("res", 1080)) {
                 720, 1280 -> 720
@@ -204,7 +245,7 @@ class MainActivity : Activity() {
             wantBitrate = intent.getIntExtra("bitrate", 10)
         }
         if (intent.hasExtra("camera")) {
-            wantCamera = intent.getStringExtra("camera")
+            wantCamera = intent.getStringExtra("camera")?.takeIf { it.isNotBlank() }
         }
         if (intent.hasExtra("codec")) {
             wantMjpeg = normalizeCodec(intent.getStringExtra("codec")) != "h264"
@@ -224,18 +265,44 @@ class MainActivity : Activity() {
         if (intent.hasExtra("maxexp")) {
             wantMaxExp = intent.getIntExtra("maxexp", 0).coerceAtLeast(0)
         }
+        if (intent.hasExtra("shutter")) {
+            // Parsed in StreamService into maxExposureUs. Shutter wins over maxexp.
+            hasShutter = true
+            wantShutter = intent.getStringExtra("shutter")
+        } else if (intent.hasExtra("maxexp")) {
+            hasShutter = false
+            wantShutter = null
+        }
+        if (intent.hasExtra("iso")) {
+            wantIso = intent.getIntExtra("iso", 0)
+        }
+        if (intent.hasExtra("maxgain")) {
+            wantMaxGain = intent.getIntExtra("maxgain", 0).coerceAtLeast(0)
+        }
         if (intent.hasExtra("jpeg")) {
             wantJpeg = intent.getStringExtra("jpeg")
         }
         if (intent.hasExtra("mux")) {
             wantMux = normalizeMux(intent.getStringExtra("mux"))
         }
+        if (intent.hasExtra("af")) {
+            wantAfLock = intent.getBooleanExtra("af", false)
+        }
+        if (intent.hasExtra("focus")) {
+            val focus = intent.getStringExtra("focus")?.trim()?.lowercase(Locale.US)
+            wantAfLock = focus == "lock" || focus == "locked" || focus == "true" || focus == "1"
+        }
         if (::toggleCodec.isInitialized) {
             updating = true
             toggleCodec.isChecked = wantMjpeg
             updating = false
         }
-        if (intent.getBooleanExtra("autostart", false)) {
+        if (::toggleAf.isInitialized) {
+            updating = true
+            toggleAf.isChecked = wantAfLock
+            updating = false
+        }
+        if (autostart) {
             startWhenReady = true
         }
         intent.removeExtra("autostart")
@@ -392,7 +459,10 @@ class MainActivity : Activity() {
             if (!updating && streaming) service?.setAeLock(checked)
         }
         toggleAf.setOnCheckedChangeListener { _, checked ->
-            if (!updating && streaming) service?.setAfLock(checked)
+            if (!updating) {
+                wantAfLock = checked
+                if (streaming) service?.setAfLock(checked)
+            }
         }
         toggleCodec.setOnCheckedChangeListener { _, checked ->
             if (!updating) wantMjpeg = checked
@@ -468,6 +538,9 @@ class MainActivity : Activity() {
             wantEdge?.let { putExtra(StreamService.EXTRA_EDGE, it) }
             wantNr?.let { putExtra(StreamService.EXTRA_NR, it) }
             wantMaxExp?.let { putExtra(StreamService.EXTRA_MAXEXP, it) }
+            if (hasShutter) putExtra(StreamService.EXTRA_SHUTTER, wantShutter ?: "")
+            wantIso?.let { putExtra(StreamService.EXTRA_ISO, it) }
+            wantMaxGain?.let { putExtra(StreamService.EXTRA_MAXGAIN, it) }
             wantJpeg?.let { putExtra(StreamService.EXTRA_JPEG, it) }
             putExtra(StreamService.EXTRA_MUX, wantMux)
         }
@@ -520,13 +593,30 @@ class MainActivity : Activity() {
         spinnerFps.isEnabled = enabled
         spinnerBitrate.isEnabled = enabled
         toggleCodec.isEnabled = enabled
+        if (streaming != appliedScreenStreaming) {
+            appliedScreenStreaming = streaming
+            applyScreenStreamingState(streaming)
+        }
         if (streaming) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             updating = true
-            toggleAe.isChecked = status.aeLock
-            toggleAf.isChecked = status.afLock
+            if (toggleAe.isChecked != status.aeLock) toggleAe.isChecked = status.aeLock
+            if (toggleAf.isChecked != status.afLock) toggleAf.isChecked = status.afLock
             updating = false
+        }
+    }
+
+    private fun applyScreenStreamingState(active: Boolean) {
+        val attrs = window.attributes
+        if (active) {
+            if (attrs.screenBrightness != STREAMING_BRIGHTNESS) {
+                savedBrightness = attrs.screenBrightness
+            }
+            attrs.screenBrightness = STREAMING_BRIGHTNESS
+            window.attributes = attrs
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
+            attrs.screenBrightness = savedBrightness
+            window.attributes = attrs
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
@@ -565,5 +655,6 @@ class MainActivity : Activity() {
     companion object {
         private val BITRATES = listOf(8, 10, 12)
         private const val REQUEST_PERMS = 42
+        private const val STREAMING_BRIGHTNESS = 0.02f
     }
 }

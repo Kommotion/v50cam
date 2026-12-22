@@ -1,5 +1,6 @@
 package com.nick.v50cam
 
+import android.os.Process
 import android.util.Log
 import java.io.IOException
 import java.net.InetAddress
@@ -78,6 +79,10 @@ internal class TcpServer(
         }, "V50Cam-accept")
         val send = Thread({
             try {
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+                } catch (_: Throwable) {
+                }
                 sendLoop()
             } catch (t: Throwable) {
                 Log.e(TAG, "send thread", t)
@@ -103,11 +108,14 @@ internal class TcpServer(
         // after this returns and before the socket is closed. acceptLoop checks
         // running under the same lock. Closing before join lets a blocked write
         // throw and the send thread exit.
+        var droppedSlot: EncodedFrame?
         synchronized(lock) {
+            droppedSlot = slot
             slot = null
             headerPending = null
             lock.notifyAll()
         }
+        droppedSlot?.release()
         closeClient()
         acceptThread?.joinQuiet()
         sendThread?.joinQuiet()
@@ -115,12 +123,14 @@ internal class TcpServer(
         sendThread = null
         closeClient()
         synchronized(lock) {
+            droppedSlot = slot
             slot = null
             headerPending = null
             needIdr = true
             syncArmed = false
             lock.notifyAll()
         }
+        droppedSlot?.release()
         if (clientConnected) {
             clientConnected = false
             try {
@@ -142,8 +152,9 @@ internal class TcpServer(
 
     /** Called when a new encoder starts so the next client waits for that encoder's SPS and IDR. */
     fun onEncoderRestart() {
-        synchronized(lock) {
+        val droppedSlot: EncodedFrame? = synchronized(lock) {
             cachedSpsPps = null
+            val old = slot
             slot = null
             // A connect that has not flushed its prefix yet must keep it. Sending
             // another prefix after a frame unit would open a second, empty JPEG.
@@ -155,7 +166,9 @@ internal class TcpServer(
             needIdr = true
             syncArmed = false
             lock.notifyAll()
+            old
         }
+        droppedSlot?.release()
         requestSync()
     }
 
@@ -172,12 +185,17 @@ internal class TcpServer(
 
     /**
      * Called on the encoder thread. Must return immediately.
-     * The bytes in [frame] are already a private copy.
+     * Ownership of [frame] transfers to [TcpServer], which calls [EncodedFrame.release]
+     * after the frame is written or discarded.
      */
     fun offer(frame: EncodedFrame) {
         var askSync = false
+        var toRelease: EncodedFrame? = null
         synchronized(lock) {
-            if (client.get() == null) return
+            if (client.get() == null) {
+                toRelease = frame
+                return@synchronized
+            }
             if (needIdr && !frame.isKey) {
                 val n = dropped.incrementAndGet()
                 if (n == 1L || n % 30L == 0L) {
@@ -187,6 +205,7 @@ internal class TcpServer(
                     syncArmed = true
                     askSync = true
                 }
+                toRelease = frame
                 return@synchronized
             }
             val queued = slot
@@ -201,9 +220,11 @@ internal class TcpServer(
                         syncArmed = true
                         askSync = true
                     }
+                    toRelease = frame
                     return@synchronized
                 }
                 dropped.incrementAndGet()
+                toRelease = queued
                 slot = frame
                 needIdr = false
                 syncArmed = false
@@ -217,6 +238,7 @@ internal class TcpServer(
             }
             lock.notifyAll()
         }
+        toRelease?.release()
         if (askSync) requestSync()
     }
 
@@ -267,9 +289,11 @@ internal class TcpServer(
         } catch (e: Exception) {
             Log.w(TAG, "socket options", e)
         }
+        var droppedSlot: EncodedFrame? = null
         val previous: Socket? = synchronized(lock) {
             if (!running) return false
             val old = client.getAndSet(socket)
+            droppedSlot = slot
             slot = null
             needIdr = true
             syncArmed = true
@@ -279,6 +303,7 @@ internal class TcpServer(
             lock.notifyAll()
             old
         }
+        droppedSlot?.release()
         if (previous != null) {
             try {
                 previous.close()
@@ -331,6 +356,8 @@ internal class TcpServer(
             } catch (t: Throwable) {
                 Log.e(TAG, "send failed", t)
                 disconnectIfCurrent(current)
+            } finally {
+                frame?.release()
             }
         }
     }
@@ -342,31 +369,42 @@ internal class TcpServer(
         sps: ByteArray?
     ) {
         if (header == null && frame == null) return
-        val parts = ArrayList<ByteArray>(3)
-        if (header != null) parts.add(header)
-        if (frame != null) {
-            if (!lookahead && frame.isKey && !frame.startsWithSps && sps != null) {
-                if (header == null || !header.contentEquals(sps)) parts.add(sps)
-            }
-            parts.add(frame.data)
-        }
-        var total = 0
-        for (part in parts) total += part.size
-        val out = ByteArray(total)
-        var offset = 0
-        for (part in parts) {
-            System.arraycopy(part, 0, out, offset, part.size)
-            offset += part.size
-        }
+        val needExtraSps = frame != null &&
+            !lookahead &&
+            frame.isKey &&
+            !frame.startsWithSps &&
+            sps != null &&
+            (header == null || !header.contentEquals(sps))
+
         val started = System.nanoTime()
         val stream = socket.getOutputStream()
-        stream.write(out)
+        val totalBytes: Int
+        if (header == null && !needExtraSps && frame != null) {
+            // Fast path: write the frame buffer directly with no intermediate copy.
+            stream.write(frame.data, 0, frame.length)
+            totalBytes = frame.length
+        } else {
+            var written = 0
+            if (header != null) {
+                stream.write(header)
+                written += header.size
+            }
+            if (needExtraSps && sps != null) {
+                stream.write(sps)
+                written += sps.size
+            }
+            if (frame != null) {
+                stream.write(frame.data, 0, frame.length)
+                written += frame.length
+            }
+            totalBytes = written
+        }
         stream.flush()
         val writeNs = System.nanoTime() - started
-        bytesSent.addAndGet(out.size.toLong())
+        bytesSent.addAndGet(totalBytes.toLong())
         val tookMs = writeNs / 1_000_000L
         if (tookMs > 80) {
-            Log.w(TAG, "slow client write ${tookMs}ms (${out.size} bytes)")
+            Log.w(TAG, "slow client write ${tookMs}ms ($totalBytes bytes)")
         }
         if (frame != null) {
             try {
@@ -383,14 +421,17 @@ internal class TcpServer(
             socket.close()
         } catch (_: Exception) {
         }
-        synchronized(lock) {
+        val droppedSlot: EncodedFrame? = synchronized(lock) {
+            val old = slot
             slot = null
             needIdr = true
             syncArmed = false
             headerPending = null
             lookaheadSent = false
             lock.notifyAll()
+            old
         }
+        droppedSlot?.release()
         clientConnected = false
         Log.i(TAG, "client disconnected, still listening")
         try {

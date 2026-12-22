@@ -13,8 +13,18 @@ set CODEC=mjpeg
 REM MUX is lookahead (default), raw, or mpjpeg. Ignored for h264.
 REM lookahead and raw use OBS Input Format mjpeg. mpjpeg plays at 25 fps there.
 set MUX=lookahead
+REM JPEG is sw (default, software YUV->JPEG) or hw (camera hardware JPEG). Ignored for h264.
+set JPEG=sw
 REM JPEG quality, 1 to 100.
 set QUALITY=70
+REM SHUTTER values: auto, 1/60, 1/120, 1/125, 1/250, 1/500, 1/1000. auto leaves exposure alone.
+set SHUTTER=auto
+REM ISO 0 = auto. A positive ISO is the total ISO, used only when the shutter is not auto.
+set ISO=0
+REM MAXGAIN 0 = no cap. A positive value caps total ISO (for example 3200) to trade brightness for less noise.
+set MAXGAIN=3200
+REM FOCUS is auto (default, continuous AF) or lock (lock focus at start).
+set FOCUS=auto
 REM This stream has no timestamps. FFmpeg assumes 25 fps unless told otherwise,
 REM and the delay then grows. OBS and ffplay need the phone fps plus 2.
 set /a FRAMERATE=FPS+2
@@ -77,17 +87,23 @@ echo USB forward is up: this PC's port 27183 goes to the phone's port 27183.
 set "INPUT_FORMAT=h264"
 if /i not "%CODEC%"=="h264" set "INPUT_FORMAT=mjpeg"
 if /i not "%CODEC%"=="h264" if /i "%MUX%"=="mpjpeg" set "INPUT_FORMAT=mpjpeg"
-set "MUX_ARG="
-if /i "%CODEC%"=="mjpeg" set "MUX_ARG=--es mux %MUX%"
+set "EXTRA_ARGS="
+if /i not "%CODEC%"=="h264" if not "%MUX%"=="" set "EXTRA_ARGS=%EXTRA_ARGS% --es mux %MUX%"
+if /i not "%CODEC%"=="h264" if not "%JPEG%"=="" set "EXTRA_ARGS=%EXTRA_ARGS% --es jpeg %JPEG%"
+if not "%QUALITY%"=="" set "EXTRA_ARGS=%EXTRA_ARGS% --ei quality %QUALITY%"
+if not "%SHUTTER%"=="" set "EXTRA_ARGS=%EXTRA_ARGS% --es shutter %SHUTTER%"
+if not "%ISO%"=="" set "EXTRA_ARGS=%EXTRA_ARGS% --ei iso %ISO%"
+if not "%MAXGAIN%"=="" set "EXTRA_ARGS=%EXTRA_ARGS% --ei maxgain %MAXGAIN%"
+if not "%FOCUS%"=="" set "EXTRA_ARGS=%EXTRA_ARGS% --es focus %FOCUS%"
 
 if "%CAMERA%"=="" goto start_default
-echo Starting V50Cam: %RES%p, %FPS% fps, %BITRATE% Mbps, %CODEC% mux=%MUX% q=%QUALITY%, camera %CAMERA%
-"%ADB_CMD%" shell am start -n com.nick.v50cam/.MainActivity --ei res %RES% --ei fps %FPS% --ei bitrate %BITRATE% --es codec %CODEC% --ei quality %QUALITY% %MUX_ARG% --es camera "%CAMERA%" --ez autostart true
+echo Starting V50Cam: %RES%p, %FPS% fps, %BITRATE% Mbps, %CODEC% mux=%MUX% jpeg=%JPEG% q=%QUALITY% shutter=%SHUTTER% iso=%ISO% maxgain=%MAXGAIN% focus=%FOCUS%, camera %CAMERA%
+"%ADB_CMD%" shell am start -n com.nick.v50cam/.MainActivity --ei res %RES% --ei fps %FPS% --ei bitrate %BITRATE% --es codec %CODEC%%EXTRA_ARGS% --es camera "%CAMERA%" --ez autostart true
 goto started
 
 :start_default
-echo Starting V50Cam: %RES%p, %FPS% fps, %BITRATE% Mbps, %CODEC% mux=%MUX% q=%QUALITY%, main back camera
-"%ADB_CMD%" shell am start -n com.nick.v50cam/.MainActivity --ei res %RES% --ei fps %FPS% --ei bitrate %BITRATE% --es codec %CODEC% --ei quality %QUALITY% %MUX_ARG% --ez autostart true
+echo Starting V50Cam: %RES%p, %FPS% fps, %BITRATE% Mbps, %CODEC% mux=%MUX% jpeg=%JPEG% q=%QUALITY% shutter=%SHUTTER% iso=%ISO% maxgain=%MAXGAIN% focus=%FOCUS%, main back camera
+"%ADB_CMD%" shell am start -n com.nick.v50cam/.MainActivity --ei res %RES% --ei fps %FPS% --ei bitrate %BITRATE% --es codec %CODEC%%EXTRA_ARGS% --ez autostart true
 
 :started
 if errorlevel 1 goto start_fail

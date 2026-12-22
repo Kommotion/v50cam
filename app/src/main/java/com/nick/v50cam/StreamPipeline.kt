@@ -96,6 +96,8 @@ internal class StreamPipeline(
     private var runEdge = ""
     private var runNr = ""
     private var runMaxExpUs = 0
+    private var runIso = 0
+    private var runMaxGain = 0
     private var runJpegHw = false
     private var runMux = "lookahead"
     private var templateId = CameraDevice.TEMPLATE_RECORD
@@ -108,13 +110,19 @@ internal class StreamPipeline(
     private var aeOff = false
     private var sensitivityRange: Range<Int>? = null
     private var exposureRange: Range<Long>? = null
+    /** Null when CONTROL_POST_RAW_SENSITIVITY_BOOST is not a request key. 100 = 1x. */
+    private var boostRange: Range<Int>? = null
     private var manualApplied = false
     private var manualExpNs = 0L
     private var manualIso = 0
+    /** Null when post-raw boost is not set. 100 = 1x. */
+    private var manualBoost: Int? = null
     private var manualFrameNs = 0L
+    private var aeWaitFrames = 0
+    private var lastExposureLogMs = 0L
 
-    private var restarts = 0
-    private var restartWindowStart = 0L
+    private var restartAttempt = 0
+    private var lastRestartMs = 0L
     private var restartQueued = false
 
     private var shownFps = 0.0
@@ -140,8 +148,9 @@ internal class StreamPipeline(
         // Drop a status that was posted during stop() and captured streaming==true.
         publishGeneration++
         fatalSent.set(false)
-        restarts = 0
-        restartWindowStart = SystemClock.elapsedRealtime()
+        restartAttempt = 0
+        lastRestartMs = 0L
+        restartQueued = false
         val thread = HandlerThread("V50Cam-camera")
         thread.start()
         cameraThread = thread
@@ -187,6 +196,7 @@ internal class StreamPipeline(
         }
         server = null
         streaming = false
+        restartQueued = false
         mainHandler.removeCallbacks(ticker)
         shownFps = 0.0
         shownMbps = 0.0
@@ -280,6 +290,8 @@ internal class StreamPipeline(
         runEdge = request.edgeMode
         runNr = request.nrMode
         runMaxExpUs = request.maxExposureUs.coerceAtLeast(0)
+        runIso = request.iso.coerceAtLeast(0)
+        runMaxGain = request.maxGain.coerceAtLeast(0)
         runJpegHw = runCodec != "h264" && request.jpegMode == "hw"
         runMux = normalizeMux(request.mux)
         if (runCodec == "h264" && request.jpegMode == "hw") {
@@ -288,7 +300,10 @@ internal class StreamPipeline(
         manualApplied = false
         manualExpNs = 0L
         manualIso = 0
+        manualBoost = null
         manualFrameNs = 0L
+        aeWaitFrames = 0
+        lastExposureLogMs = 0L
         aeLock = request.aeLock
         afLock = request.afLock
         lockedDistance = null
@@ -300,19 +315,7 @@ internal class StreamPipeline(
         server?.onEncoderRestart()
         encoderSurface = openEncoder()
         val mode = notes.joinToString(" ")
-        detail = buildString {
-            if (mode.isNotEmpty()) {
-                append(mode)
-                append(' ')
-            }
-            append("${runHeight}p at $runFps fps, ${runBitrateMbps} Mbps. ")
-            append(runLabel)
-            append(". ")
-            append(encoder?.summary.orEmpty())
-            append(". Port ")
-            append(STREAM_PORT)
-            append('.')
-        }
+        detail = buildStreamingDetail(mode)
         streaming = true
         shownFps = 0.0
         shownMbps = 0.0
@@ -391,12 +394,19 @@ internal class StreamPipeline(
         try {
             manager.openCamera(runCameraId, callback, cameraHandler)
         } catch (t: Throwable) {
-            reportFatal(openError(t))
+            if (isFatalOpenError(t) || restartAttempt == 0) {
+                reportFatal(openError(t))
+            } else {
+                Log.w(TAG, "camera reopen failed on attempt #$restartAttempt", t)
+                scheduleRestart(openError(t))
+            }
         }
     }
 
     @Suppress("DEPRECATION")
     private fun createSession(camera: CameraDevice, gen: Int) {
+        // A restarted session waits for AE again when manual exposure is not on yet.
+        aeWaitFrames = 0
         val surface = encoderSurface
         if (surface == null || stopping || gen != currentGen()) {
             reportFatal("Encoder surface is gone.")
@@ -427,7 +437,12 @@ internal class StreamPipeline(
                             }
                             encoder?.requestSync()
                             armNoFrameWatch(gen)
-                            val exp = if (runMaxExpUs > 0) "maxexp=${runMaxExpUs}us pending" else "ae"
+                            val cap = if (runMaxGain > 0) " maxgain=$runMaxGain" else ""
+                            val exp = when {
+                                runMaxExpUs <= 0 -> "ae"
+                                runIso > 0 -> "maxexp=${runMaxExpUs}us iso=$runIso$cap pending"
+                                else -> "maxexp=${runMaxExpUs}us$cap pending"
+                            }
                             logStreaming(exp)
                             publish()
                         } catch (t: Throwable) {
@@ -464,34 +479,26 @@ internal class StreamPipeline(
 
     private fun scheduleRestart(reason: String) {
         if (stopping || ignoringClose || restartQueued) return
-        val now = SystemClock.elapsedRealtime()
-        if (now - restartWindowStart > 30_000) {
-            restarts = 0
-            restartWindowStart = now
-        }
-        restarts++
-        if (restarts > 3) {
-            val blocked = if (Build.VERSION.SDK_INT >= 31) {
-                SensorPrivacy.cameraBlocked(context)
-            } else {
-                false
-            }
-            val privacy = blocked == true ||
-                (blocked == null &&
-                    Build.VERSION.SDK_INT >= 31 &&
-                    (reason.contains("disconnect") || reason.contains("disabled")))
-            reportFatal(
-                if (privacy) {
-                    context.getString(R.string.camera_qs_off)
-                } else {
-                    "Camera kept failing ($reason). Stopped."
-                }
-            )
+        if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            reportFatal("Camera permission is not granted.")
             return
         }
+        if (Build.VERSION.SDK_INT >= 31 && SensorPrivacy.cameraBlocked(context) == true) {
+            reportFatal(context.getString(R.string.camera_qs_off))
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (lastRestartMs != 0L && now - lastRestartMs > RESTART_RESET_MS) {
+            restartAttempt = 0
+        }
+        val delayMs = RESTART_BACKOFF_MS[restartAttempt.coerceAtMost(RESTART_BACKOFF_MS.lastIndex)]
+        restartAttempt++
+        lastRestartMs = now
         restartQueued = true
         val scheduledGen = currentGen()
-        detail = "Restarting after $reason."
+        val delayLabel = if (delayMs < 1000L) "${delayMs}ms" else "${delayMs / 1000}s"
+        Log.w(TAG, "scheduling restart #$restartAttempt in $delayLabel after $reason")
+        detail = "Restarting in $delayLabel after $reason (attempt $restartAttempt)."
         publish()
         cameraHandler?.postDelayed({
             restartQueued = false
@@ -504,7 +511,7 @@ internal class StreamPipeline(
                 val gen = bumpGen()
                 server?.onEncoderRestart()
                 encoderSurface = openEncoder()
-                detail = "Restarted after $reason. ${encoder?.summary.orEmpty()}"
+                detail = buildStreamingDetail("Restarted after $reason.")
                 streaming = true
                 lastTickMs = SystemClock.elapsedRealtime()
                 lastFrames = 0L
@@ -513,10 +520,31 @@ internal class StreamPipeline(
                 shownMbps = 0.0
                 publish()
                 openCamera(manager, gen)
+            } catch (t: SecurityException) {
+                reportFatal("Camera permission is not granted.")
             } catch (t: Throwable) {
-                reportFatal("Restart failed: ${t.message ?: reason}")
+                Log.w(TAG, "restart attempt #$restartAttempt failed", t)
+                scheduleRestart("restart error: ${t.message ?: reason}")
             }
-        }, 400)
+        }, delayMs)
+    }
+
+    private fun buildStreamingDetail(prefix: String = ""): String = buildString {
+        if (prefix.isNotEmpty()) {
+            append(prefix)
+            append(' ')
+        }
+        if (runCodec == "h264") {
+            append("${runHeight}p at $runFps fps, ${runBitrateMbps} Mbps. ")
+        } else {
+            append("${runHeight}p at $runFps fps, JPEG q=$runQuality. ")
+        }
+        append(runLabel)
+        append(". ")
+        append(encoder?.summary.orEmpty())
+        append(". Port ")
+        append(STREAM_PORT)
+        append('.')
     }
 
     private fun openEncoder(): Surface {
@@ -528,7 +556,10 @@ internal class StreamPipeline(
                 fps = runFps,
                 bitrateBps = runBitrateMbps * 1_000_000,
                 onConfig = { annex -> server?.updateCodecConfig(annex) },
-                onFrame = { frame -> server?.offer(frame) },
+                onFrame = { frame ->
+                    val s = server
+                    if (s != null) s.offer(frame) else frame.release()
+                },
                 onError = { error -> postEncoderError(error) }
             )
         } else {
@@ -540,7 +571,11 @@ internal class StreamPipeline(
                 hardwareJpeg = runJpegHw,
                 timestampRealtime = timestampRealtime,
                 mux = runMux,
-                onFrame = { frame -> server?.offer(frame) },
+                hasClient = { server?.clientConnected == true },
+                onFrame = { frame ->
+                    val s = server
+                    if (s != null) s.offer(frame) else frame.release()
+                },
                 onError = { error -> postEncoderError(error) }
             )
             server?.onFrameWritten = { ts, writeNs -> mj.onFrameWritten(ts, writeNs) }
@@ -618,6 +653,8 @@ internal class StreamPipeline(
             b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, manualExpNs)
             b.set(CaptureRequest.SENSOR_SENSITIVITY, manualIso)
+            // 100 is 1x. Omitted when the device has no post-raw boost control.
+            manualBoost?.let { b.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, it) }
             if (manualFrameNs > 0L) b.set(CaptureRequest.SENSOR_FRAME_DURATION, manualFrameNs)
         } else {
             if (aeOn) b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
@@ -727,6 +764,7 @@ internal class StreamPipeline(
             request: CaptureRequest,
             result: TotalCaptureResult
         ) {
+            logExposureSample(result)
             maybeApplyManualExposure(result)
             if (!afLockPending) return
             val state = result.get(CaptureResult.CONTROL_AF_STATE) ?: return
@@ -764,6 +802,7 @@ internal class StreamPipeline(
         awbAuto = awb?.contains(CaptureRequest.CONTROL_AWB_MODE_AUTO) == true
         sensitivityRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
         exposureRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        boostRange = readPostRawBoostRange(chars)
         appliedTemplate = when (runTemplate) {
             "preview" -> "preview"
             "zsl" -> "zsl"
@@ -810,6 +849,10 @@ internal class StreamPipeline(
         if (runMaxExpUs > 0 && !aeOff) {
             Log.w(TAG, "maxexp=${runMaxExpUs}us ignored: AE_MODE_OFF is not available")
             runMaxExpUs = 0
+        } else if (runMaxExpUs > 0) {
+            val sensor = sensitivityRange?.let { "${it.lower}..${it.upper}" } ?: "unknown"
+            val boost = boostRange?.let { "${it.lower}..${it.upper}" } ?: "unavailable"
+            Log.i(TAG, "manual exposure range sensorIso=$sensor postRawBoost=$boost maxgain=$runMaxGain")
         }
         if (runJpegHw) logJpegTiming(chars)
     }
@@ -859,36 +902,171 @@ internal class StreamPipeline(
         }
     }
 
+    /** One line a test can scrape. Actual result values, about every 2 seconds. */
+    private fun logExposureSample(result: TotalCaptureResult) {
+        val now = SystemClock.elapsedRealtime()
+        if (lastExposureLogMs != 0L && now - lastExposureLogMs < 2_000L) return
+        val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return
+        val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: return
+        val frameNs = result.get(CaptureResult.SENSOR_FRAME_DURATION) ?: return
+        // 100 is 1x. Absent means the device did not report a digital gain.
+        val boost = result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100
+        lastExposureLogMs = now
+        Log.i(TAG, "exposure exp=${expNs / 1000}us iso=$iso frameDur=$frameNs boost=$boost")
+    }
+
+    /**
+     * Do not copy the first result. Sample when AE reports CONVERGED or LOCKED
+     * (often ~15 frames), or after 15 frames when the HAL is not still metering.
+     * SEARCHING or PRECAPTURE waits until the state settles or 30 frames pass.
+     */
+    private fun exposureSampleReady(state: Int?): Boolean {
+        if (aeWaitFrames >= 30) return true
+        if (aeWaitFrames <= 1) return false
+        if (state == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+            state == CaptureResult.CONTROL_AE_STATE_LOCKED
+        ) {
+            return true
+        }
+        if (state == CaptureResult.CONTROL_AE_STATE_SEARCHING ||
+            state == CaptureResult.CONTROL_AE_STATE_PRECAPTURE
+        ) {
+            return false
+        }
+        return aeWaitFrames >= 15
+    }
+
+    private fun clampIso(rawIso: Int): Int {
+        val isoRange = sensitivityRange
+        return if (isoRange != null) {
+            rawIso.coerceIn(isoRange.lower, isoRange.upper)
+        } else {
+            rawIso.coerceIn(50, 16000)
+        }
+    }
+
+    /**
+     * Post-raw boost is digital gain after the sensor (100 = 1x). Skip it when
+     * the range is missing or the key is not a capture request key. minSdk is 26,
+     * so the API 24 key needs no version check.
+     */
+    private fun readPostRawBoostRange(chars: CameraCharacteristics): Range<Int>? {
+        val range = chars.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+            ?: return null
+        if (range.lower > range.upper) return null
+        val keys = chars.availableCaptureRequestKeys
+        if (!keys.contains(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST)) {
+            Log.w(
+                TAG,
+                "post-raw boost range ${range.lower}..${range.upper} but the request key is unavailable"
+            )
+            return null
+        }
+        return range
+    }
+
+    /** `aeIso * aeBoost/100 * aeExp / target`, or 0 when that product is not positive. */
+    private fun exposureMatchedIso(aeIso: Int, aeBoost: Int, expNs: Long, targetNs: Long): Int {
+        if (aeIso <= 0 || expNs <= 0L || targetNs <= 0L) return 0
+        val boost = if (aeBoost > 0) aeBoost else 100
+        val isoBoost = aeIso.toLong() * boost.toLong()
+        val needed = if (isoBoost > Long.MAX_VALUE / expNs) {
+            isoBoost / 100L * expNs / targetNs
+        } else {
+            isoBoost * expNs / (100L * targetNs)
+        }
+        if (needed <= 0L) return 0
+        return needed.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    /** 0 leaves [total] alone. A positive cap limits total ISO before the sensor/boost split. */
+    private fun applyMaxGain(total: Int): Int {
+        val cap = runMaxGain
+        if (cap <= 0 || total <= cap) return total
+        Log.w(TAG, "total iso=$total capped to $cap by maxgain")
+        return cap
+    }
+
+    /**
+     * Sensor ISO takes as much of [total] as SENSOR_INFO_SENSITIVITY_RANGE allows.
+     * The remainder is post-raw boost `100 * total / sensorIso`, clamped to the
+     * boost range. The boost is null when that control is unavailable.
+     */
+    private fun splitTotalIso(total: Int): Pair<Int, Int?> {
+        val sensorIso = clampIso(total)
+        val range = boostRange
+        if (range == null || sensorIso <= 0) {
+            if (range == null && sensorIso > 0 && sensorIso != total) {
+                Log.w(TAG, "post-raw boost unavailable; iso=$total clamped to $sensorIso")
+            }
+            return sensorIso to null
+        }
+        val rawLong = 100L * total.toLong() / sensorIso.toLong()
+        val raw = rawLong.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        val boost = raw.coerceIn(range.lower, range.upper)
+        if (boost != raw) {
+            Log.w(
+                TAG,
+                "post-raw boost $raw clamped to $boost (range ${range.lower}..${range.upper})"
+            )
+        }
+        return sensorIso to boost
+    }
+
     private fun maybeApplyManualExposure(result: TotalCaptureResult) {
         if (manualApplied || runMaxExpUs <= 0 || !aeOff) return
+        aeWaitFrames++
+        val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+        if (!exposureSampleReady(aeState)) {
+            if (aeWaitFrames == 15) {
+                Log.i(TAG, "AE not settled after 15 frames (state=$aeState); waiting up to 30")
+            }
+            return
+        }
         val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return
-        val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: return
-        if (exp <= 0L || iso <= 0) return
+        val aeIso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+        if (exp <= 0L) return
+        if (runIso <= 0 && (aeIso == null || aeIso <= 0)) return
         val targetRaw = runMaxExpUs.toLong() * 1000L
         val expRange = exposureRange
         val target = if (expRange != null) targetRaw.coerceIn(expRange.lower, expRange.upper) else targetRaw
         if (target <= 0L) return
-        val rawIsoLong = iso.toLong() * exp / target
-        if (rawIsoLong <= 0L) return
-        val rawIso = rawIsoLong.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        val isoRange = sensitivityRange
-        val newIso = if (isoRange != null) rawIso.coerceIn(isoRange.lower, isoRange.upper) else rawIso.coerceIn(50, 16000)
+        val aeBoostRaw = result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+        val aeBoost = if (aeBoostRaw != null && aeBoostRaw > 0) aeBoostRaw else 100
+        val needed = if (runIso > 0) {
+            runIso
+        } else {
+            val metered = aeIso ?: return
+            val matched = exposureMatchedIso(metered, aeBoost, exp, target)
+            if (matched <= 0) return
+            matched
+        }
+        val total = applyMaxGain(needed)
+        // A fast shutter can need more ISO than the sensor range. The rest is digital gain.
+        val (sensorIso, boost) = splitTotalIso(total)
+        if (sensorIso <= 0) return
+        // Lock the frame at 1e9/fps (33_333_333 ns at 30 fps). Stretch it only
+        // when the exposure itself is longer than one frame.
         val askedFrame = if (runFps > 0) 1_000_000_000L / runFps else target
         val frame = maxOf(askedFrame, target)
         manualExpNs = target
-        manualIso = newIso
+        manualIso = sensorIso
+        manualBoost = boost
         manualFrameNs = frame
         manualApplied = true
+        val fromIso = aeIso ?: 0
+        val appliedBoost = boost ?: 100
         Log.i(
             TAG,
-            "manual exposure ${target / 1000}us iso=$newIso (from ae ${exp / 1000}us iso=$iso) frame=${frame}ns"
+            "manual exposure ${target / 1000}us iso=$sensorIso boost=$appliedBoost " +
+                "(from ae ${exp / 1000}us iso=$fromIso boost=$aeBoost) frame=${frame}ns"
         )
         if (frame != askedFrame) {
             Log.w(TAG, "frame duration raised from ${askedFrame}ns to ${frame}ns to cover exposure")
         }
         cameraHandler?.post {
             if (stopping || captureSession == null) return@post
-            logStreaming("manual ${manualExpNs / 1000}us iso=$manualIso")
+            logStreaming("manual ${manualExpNs / 1000}us iso=$manualIso boost=${manualBoost ?: 100}")
             applyRepeating()
         }
     }
@@ -953,6 +1131,16 @@ internal class StreamPipeline(
 
     private fun currentGen(): Int = synchronized(genLock) { generation }
 
+    private fun isFatalOpenError(t: Throwable): Boolean {
+        return when (t) {
+            is SecurityException, is IllegalArgumentException -> true
+            is CameraAccessException ->
+                (t.reason == CameraAccessException.CAMERA_DISABLED && Build.VERSION.SDK_INT >= 31) ||
+                    SensorPrivacy.cameraBlocked(context) == true
+            else -> false
+        }
+    }
+
     private fun openError(t: Throwable): String {
         return when (t) {
             is SecurityException -> "Camera permission is not granted."
@@ -987,8 +1175,8 @@ internal class StreamPipeline(
 
     private fun sawEncoderFrame(): Boolean {
         if (sawFrame) return true
-        val produced = encoder?.framesProduced?.get() ?: 0L
-        if (produced > 0L) sawFrame = true
+        val captured = encoder?.framesCaptured?.get() ?: 0L
+        if (captured > 0L) sawFrame = true
         return sawFrame
     }
 
@@ -1030,5 +1218,10 @@ internal class StreamPipeline(
         CameraDevice.StateCallback.ERROR_CAMERA_DEVICE -> "camera device error"
         CameraDevice.StateCallback.ERROR_CAMERA_SERVICE -> "camera service error"
         else -> "camera error $error"
+    }
+
+    companion object {
+        private val RESTART_BACKOFF_MS = longArrayOf(400L, 1_000L, 2_000L, 5_000L, 10_000L)
+        private const val RESTART_RESET_MS = 30_000L
     }
 }

@@ -81,8 +81,21 @@ The stream has no timestamps, so set `framerate` to the phone's fps + 2 (32 for 
 | `fps` | `30`, `60` | `30` |
 | `bitrate` | H.264 Mbps (8, 10, 12) | `10` |
 | `camera` | camera id shown in the app | main back camera |
+| `jpeg` (MJPEG only) | `sw` (software YUV to JPEG), `hw` (camera hardware JPEG) | `sw` |
+| `shutter` | `auto`, `1/N` (e.g. `1/250`), or microseconds | `auto` |
+| `iso` | total ISO while the shutter is manual; `0` matches the metered brightness | `0` |
+| `maxgain` | caps total ISO while the shutter is manual; `0` = no cap | `0` |
+| `focus` | `auto` (continuous AF), `lock` (lock focus at start) | `auto` |
 
-`raw` is plain concatenated JPEGs (FFmpeg holds each until the next arrives). `mpjpeg` gets a fixed 25 fps timestamp in OBS, so it isn't recommended. Advanced MJPEG A/B extras: `template record|preview|zsl`, `edge` / `nr` `off|fast|hq|default`, `maxexp N` (µs, 0 = auto exposure), `jpeg sw|hw`.
+`raw` is plain concatenated JPEGs (FFmpeg holds each until the next arrives). `mpjpeg` gets a fixed 25 fps timestamp in OBS, so it isn't recommended. Advanced MJPEG A/B extras: `template record|preview|zsl`, `edge` / `nr` `off|fast|hq|default`, `maxexp N` (µs, 0 = auto exposure). `shutter` wins over `maxexp`; an invalid `shutter` stays on auto. A manual shutter locks the frame duration to one frame, and `iso`/`maxgain` use post-raw digital gain on top of the sensor ISO when needed. The start script exposes `JPEG`, `SHUTTER`, `ISO`, `MAXGAIN`, and `FOCUS` at the top of the file.
+
+### Performance and reliability
+
+- Software JPEG encoding splits each frame into 4 horizontal strips, encodes them in parallel, and joins them into one standard baseline JPEG with restart markers. It falls back to single-thread encoding if anything doesn't validate.
+- Chroma is copied in bulk when the camera already delivers NV21, and output buffers are pooled to cut allocations and GC pauses.
+- While no client (OBS) is connected, frames are not encoded. The no-frame watchdog counts camera frames, so it doesn't trip while idle.
+- If the camera fails, the app restarts it with backoff (0.4 s up to 10 s) and keeps retrying instead of giving up after a few tries.
+- The screen is dimmed while streaming to reduce heat.
 
 ## Measuring latency
 

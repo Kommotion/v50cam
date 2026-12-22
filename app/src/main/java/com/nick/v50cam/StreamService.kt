@@ -193,8 +193,22 @@ class StreamService : Service() {
         } else {
             ""
         }
-        val maxExp = if (intent != null && intent.hasExtra(EXTRA_MAXEXP)) {
+        var maxExp = if (intent != null && intent.hasExtra(EXTRA_MAXEXP)) {
             intent.getIntExtra(EXTRA_MAXEXP, 0).coerceAtLeast(0)
+        } else {
+            0
+        }
+        // shutter wins over maxexp. Invalid values parse to auto (0) and log.
+        if (intent != null && intent.hasExtra(EXTRA_SHUTTER)) {
+            maxExp = parseShutterUs(intent.getStringExtra(EXTRA_SHUTTER))
+        }
+        val iso = if (intent != null && intent.hasExtra(EXTRA_ISO)) {
+            intent.getIntExtra(EXTRA_ISO, 0).coerceAtLeast(0)
+        } else {
+            0
+        }
+        val maxGain = if (intent != null && intent.hasExtra(EXTRA_MAXGAIN)) {
+            intent.getIntExtra(EXTRA_MAXGAIN, 0).coerceAtLeast(0)
         } else {
             0
         }
@@ -222,6 +236,8 @@ class StreamService : Service() {
             edgeMode = edge,
             nrMode = nr,
             maxExposureUs = maxExp,
+            iso = iso,
+            maxGain = maxGain,
             jpegMode = jpeg,
             mux = mux
         )
@@ -348,6 +364,9 @@ class StreamService : Service() {
         const val EXTRA_EDGE = "edge"
         const val EXTRA_NR = "nr"
         const val EXTRA_MAXEXP = "maxexp"
+        const val EXTRA_SHUTTER = "shutter"
+        const val EXTRA_ISO = "iso"
+        const val EXTRA_MAXGAIN = "maxgain"
         const val EXTRA_JPEG = "jpeg"
         const val EXTRA_MUX = "mux"
         private const val CHANNEL_ID = "v50cam"
